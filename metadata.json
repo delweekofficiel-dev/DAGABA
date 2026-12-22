@@ -1,0 +1,6 @@
+{
+  "name": "Dagaba — Animaux au Mali",
+  "description": "Plateforme mobile-first et installable (PWA) de vente d'animaux au Mali (Phase 1 : chèvres, moutons, bœufs, poulets et lapins, contact direct par appel et WhatsApp).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
