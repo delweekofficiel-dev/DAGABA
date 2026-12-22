@@ -1,4 +1,4 @@
-import { AnimalCategory, Language, ReportReason, SexOption } from './types';
+import { AnimalCategory, Language, ListingStatus, ReportReason, SexOption } from './types';
 
 interface Translations {
   appName: string;
@@ -15,7 +15,9 @@ interface Translations {
   navAccount: string;
   searchPlaceholder: string;
   allCategories: string;
+  allRegions: string;
   allCities: string;
+  regionLabel: string;
   filters: string;
   clearFilters: string;
   resultsCount: (n: number) => string;
@@ -38,6 +40,7 @@ interface Translations {
   lotLabel: (qty: number) => string;
   perUnit: string;
   soldBadge: string;
+  statusLabels: Record<ListingStatus, string>;
   verifiedSeller: string;
   verificationPending: string;
   vaccinated: string;
@@ -127,7 +130,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     tagline: 'Le marché des animaux au Mali',
     heroTitle: 'Achetez et vendez vos animaux en toute simplicité',
     heroSubtitle:
-      'Chèvres, moutons, bœufs, poulets et lapins partout au Mali. Contactez directement le vendeur par appel ou WhatsApp.',
+      'Chèvres, moutons, bœufs, poulets, lapins et autres animaux partout au Mali. Contactez directement le vendeur par appel ou WhatsApp.',
     heroPublishCta: 'Publier une annonce',
     heroBrowseCta: 'Voir les annonces',
     navExplore: 'Annonces',
@@ -138,7 +141,9 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     navAccount: 'Compte',
     searchPlaceholder: 'Rechercher : Ladoum, chèvre, poulet, Ségou…',
     allCategories: 'Tout',
+    allRegions: 'Toutes les régions',
     allCities: 'Toutes les villes',
+    regionLabel: 'Région',
     filters: 'Filtres',
     clearFilters: 'Réinitialiser',
     resultsCount: (n) => (n <= 1 ? `${n} annonce` : `${n} annonces`),
@@ -165,6 +170,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       boeuf: 'Bœufs',
       poulet: 'Poulets',
       lapin: 'Lapins',
+      autre: 'Autres animaux',
     },
     categoryExamples: {
       chevre: 'Sahel, Rousse, locale',
@@ -172,11 +178,18 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       boeuf: 'Zébu Peul, Maure, N’Dama',
       poulet: 'Chair, coquelets, pondeuses',
       lapin: 'Reproducteurs, lots élevage',
+      autre: 'Pintades, canards, dindons, chevaux, ânes (espèces protégées interdites)',
     },
     unitPriceLabel: 'Prix unitaire',
     lotLabel: (qty) => `Lot de ${qty}`,
     perUnit: 'par tête',
     soldBadge: 'Vendu',
+    statusLabels: {
+      en_attente: 'En attente',
+      active: 'Disponible',
+      vendu: 'Vendu',
+      retire: 'Retirée',
+    },
     verifiedSeller: 'Vendeur vérifié',
     verificationPending: 'Vérification en attente',
     vaccinated: 'Vacciné',
@@ -264,7 +277,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     citesWarningTitle: 'Espèces protégées strictement interdites',
     citesWarningBody:
       'La vente d’espèces sauvages protégées ou menacées (liste CITES et lois du Mali) est interdite. Les reptiles et animaux exotiques nécessiteront un permis et une validation manuelle après la Phase 2.',
-    safetyFooterNote: 'Dagaba · Phase 1 — Chèvres, moutons, bœufs, poulets et lapins au Mali.',
+    safetyFooterNote: 'Dagaba · Chèvres, moutons, bœufs, poulets, lapins et autres animaux au Mali.',
     similarListings: 'Annonces similaires',
     watchVideo: 'Ouvrir la vidéo',
   },
@@ -284,7 +297,9 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     navAccount: 'Kɔnti',
     searchPlaceholder: 'Ɲini: saga, ba, shɛ, Ségou…',
     allCategories: 'Bɛɛ',
+    allRegions: 'Maraw bɛɛ',
     allCities: 'Duguw bɛɛ',
+    regionLabel: 'Mara',
     filters: 'Tɔmɔli',
     clearFilters: 'Se kɔ',
     resultsCount: (n) => `Anɔnsi ${n}`,
@@ -311,6 +326,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       boeuf: 'Misiw',
       poulet: 'Shɛw',
       lapin: 'Sɔgɔninjɛw',
+      autre: 'Bagan wɛrɛw',
     },
     categoryExamples: {
       chevre: 'Sahel, Rousse, dugukolo',
@@ -318,11 +334,18 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       boeuf: 'Zébu, N’Dama',
       poulet: 'Balo, shɛninw, fan cili',
       lapin: 'Balo ani den bɔ',
+      autre: 'Kamiw, tonkonow, sow, faliw (bagan dagalenw tɛ)',
     },
     unitPriceLabel: 'Kelen sɔngɔ',
     lotLabel: (qty) => `Kulu: ${qty}`,
     perUnit: 'kelen',
     soldBadge: 'A feerera',
+    statusLabels: {
+      en_attente: 'A bɛ kɔnɔ',
+      active: 'A bɛ yen',
+      vendu: 'A feerera',
+      retire: 'A bɔra yen',
+    },
     verifiedSeller: 'Feerela sɛgɛsɛgɛlen',
     verificationPending: 'Sɛgɛsɛgɛli bɛ kɛra',
     vaccinated: 'Piki kɛra',
@@ -410,7 +433,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     citesWarningTitle: 'Bagan dagalenw feere dagalen tɛ',
     citesWarningBody:
       'Kungosɔgɔ minnu sariya bɛ u tanga (CITES ani Mali sariyaw), olu feere dagalen tɛ Dagaba kan.',
-    safetyFooterNote: 'Dagaba · Sen 1 — Baw, sagaw, misiw, shɛw ani sɔgɔninjɛw Mali la.',
+    safetyFooterNote: 'Dagaba · Baw, sagaw, misiw, shɛw, sɔgɔninjɛw ani bagan wɛrɛw Mali la.',
     similarListings: 'Bagan ɲɔgɔnmaw',
     watchVideo: 'Wideyo lajɛ',
   },

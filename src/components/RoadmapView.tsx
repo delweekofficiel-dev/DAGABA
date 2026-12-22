@@ -39,10 +39,10 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({ lang, onBack }) => {
               Phase 1 · Version simple et contact direct
             </h2>
             <p className="mt-2 text-sm text-[#4A5D52] leading-relaxed">
-              Inscription vendeur (+223), publication d’annonces avec photos compressées et prix en FCFA (à l’unité ou par lot), recherche et filtres par ville/race/prix, favoris, messages internes, signalements et contact direct par appel ou WhatsApp. Aucun paiement en ligne dans cette phase.
+              Inscription simple par e-mail et mot de passe (Supabase Auth), publication d’annonces avec photos compressées et prix en FCFA (à l’unité ou par lot), recherche et filtres par ville/race/prix, favoris, messages internes en temps réel, signalements et contact direct par appel ou WhatsApp. Aucun paiement en ligne dans cette phase.
             </p>
             <div className="mt-2 text-xs font-medium text-[#14221A]">
-              Catégories ouvertes : Chèvres · Moutons · Bœufs · Poulets · Lapins
+              Catégories ouvertes : Chèvres · Moutons · Bœufs · Poulets · Lapins · Autres animaux
             </div>
           </div>
 

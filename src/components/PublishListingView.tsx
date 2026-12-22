@@ -4,8 +4,11 @@ import {
   AnimalCategory,
   AnimalListing,
   CATEGORY_IMAGES,
+  inferRegionFromCity,
   Language,
+  ListingStatus,
   MALI_CITIES,
+  MALI_REGIONS,
   PHASE1_CATEGORIES,
   SaleMode,
   SellerProfile,
@@ -19,7 +22,12 @@ interface PublishListingViewProps {
   currentUser: SellerProfile;
   editingListing?: AnimalListing | null;
   onCancel: () => void;
-  onSave: (data: Omit<AnimalListing, 'id' | 'views' | 'createdAt' | 'updatedAt' | 'status' | 'sellerId'>, editingId?: string) => void;
+  onSave: (
+    data: Omit<AnimalListing, 'id' | 'views' | 'createdAt' | 'updatedAt' | 'status' | 'sellerId'> & {
+      status?: Exclude<ListingStatus, 'retire'>;
+    },
+    editingId?: string
+  ) => Promise<boolean>;
 }
 
 export const PublishListingView: React.FC<PublishListingViewProps> = ({
@@ -40,8 +48,13 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
   const [saleMode, setSaleMode] = useState<SaleMode>(editingListing?.saleMode ?? 'unite');
   const [quantity, setQuantity] = useState(String(editingListing?.quantity ?? 1));
   const [priceFcfa, setPriceFcfa] = useState(editingListing ? String(editingListing.priceFcfa) : '');
-  const [city, setCity] = useState(editingListing?.city ?? currentUser.city ?? 'Bamako');
+  const initialCity = editingListing?.city ?? currentUser.city ?? 'Bamako';
+  const [city, setCity] = useState(initialCity);
+  const [region, setRegion] = useState(editingListing?.region ?? inferRegionFromCity(initialCity));
   const [neighborhood, setNeighborhood] = useState(editingListing?.neighborhood ?? currentUser.neighborhood ?? '');
+  const [listingStatus, setListingStatus] = useState<Exclude<ListingStatus, 'retire'>>(
+    editingListing && editingListing.status !== 'retire' ? editingListing.status : 'active'
+  );
   const [description, setDescription] = useState(editingListing?.description ?? '');
   const [photos, setPhotos] = useState<string[]>(editingListing?.photos ?? []);
   const [videoUrl, setVideoUrl] = useState(editingListing?.videoUrl ?? '');
@@ -49,6 +62,7 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
   const [vetCertificate, setVetCertificate] = useState(editingListing?.vetCertificate ?? false);
   const [legalAccepted, setLegalAccepted] = useState(Boolean(editingListing));
   const [uploading, setUploading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const qtyNum = Math.max(1, parseInt(quantity, 10) || 1);
@@ -81,8 +95,9 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || uploading) return;
     setError(null);
     if (!title.trim() || !breed.trim() || !age.trim() || priceNum <= 0) {
       setError(
@@ -109,29 +124,43 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
 
     const finalPhotos = photos.length > 0 ? photos : [CATEGORY_IMAGES[category]];
 
-    onSave(
-      {
-        category,
-        title: title.trim(),
-        breed: breed.trim(),
-        age: age.trim(),
-        sex,
-        weightKg: weightKg ? Number(weightKg) : undefined,
-        saleMode,
-        quantity: saleMode === 'lot' ? qtyNum : 1,
-        priceFcfa: priceNum,
-        city,
-        neighborhood: neighborhood.trim() || undefined,
-        description:
-          description.trim() ||
-          `${t.categoryLabels[category]} ${breed.trim()}, ${age.trim()}, disponible à ${city}.`,
-        photos: finalPhotos,
-        videoUrl: cleanedVideoUrl || undefined,
-        vaccinated,
-        vetCertificate,
-      },
-      editingListing?.id
-    );
+    setSubmitting(true);
+    try {
+      const ok = await onSave(
+        {
+          category,
+          title: title.trim(),
+          breed: breed.trim(),
+          age: age.trim(),
+          sex,
+          weightKg: weightKg ? Number(weightKg) : undefined,
+          saleMode,
+          quantity: qtyNum,
+          priceFcfa: priceNum,
+          region,
+          city,
+          neighborhood: neighborhood.trim() || undefined,
+          description:
+            description.trim() ||
+            `${t.categoryLabels[category]} ${breed.trim()}, ${age.trim()}, disponible à ${city} (${region}).`,
+          photos: finalPhotos,
+          videoUrl: cleanedVideoUrl || undefined,
+          vaccinated,
+          vetCertificate,
+          status: listingStatus,
+        },
+        editingListing?.id
+      );
+      if (!ok) {
+        setError(
+          lang === 'bm'
+            ? 'Anɔnsi ma se ka mara. A lajɛ kokura.'
+            : 'Impossible d’enregistrer l’annonce. Vérifiez votre connexion et réessayez.'
+        );
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -151,11 +180,11 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
         </h1>
         <p className="mt-2 text-sm text-[#4A5D52] leading-relaxed">{t.publishSubtitle}</p>
 
-        <form onSubmit={handleSubmit} className="mt-6 space-y-6">
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-6 space-y-6">
           {/* Category Picker */}
           <div className="space-y-2">
-            <span className="text-sm font-semibold text-[#14221A]">Catégorie (Phase 1)</span>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <span className="text-sm font-semibold text-[#14221A]">Catégorie</span>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {PHASE1_CATEGORIES.map((cat) => (
                 <button
                   key={cat}
@@ -271,19 +300,20 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {saleMode === 'lot' && (
-                <label className="block space-y-1.5">
-                  <span className="text-sm font-semibold text-[#14221A]">{t.quantity} (ex: 50 poulets) *</span>
-                  <input
-                    type="number"
-                    min="2"
-                    inputMode="numeric"
-                    value={quantity}
-                    onChange={(e) => setQuantity(e.target.value)}
-                    className="w-full min-h-[48px] px-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-[15px] tabular-nums"
-                  />
-                </label>
-              )}
+              <label className="block space-y-1.5">
+                <span className="text-sm font-semibold text-[#14221A]">
+                  {saleMode === 'lot' ? `${t.quantity} disponible (lot) *` : `${t.quantity} disponible *`}
+                </span>
+                <input
+                  type="number"
+                  min={saleMode === 'lot' ? 2 : 1}
+                  inputMode="numeric"
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-[15px] tabular-nums"
+                  required
+                />
+              </label>
 
               <label className="block space-y-1.5">
                 <span className="text-sm font-semibold text-[#14221A]">
@@ -308,13 +338,32 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
             </div>
           </div>
 
-          {/* Location */}
+          {/* Location (Region + City + Neighborhood) & Status */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-[#F0F4F0]">
+            <label className="block space-y-1.5">
+              <span className="text-sm font-semibold text-[#14221A]">{t.regionLabel} *</span>
+              <select
+                value={region}
+                onChange={(e) => setRegion(e.target.value)}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-[15px]"
+              >
+                {MALI_REGIONS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </label>
+
             <label className="block space-y-1.5">
               <span className="text-sm font-semibold text-[#14221A]">{t.cityLabel} *</span>
               <select
                 value={city}
-                onChange={(e) => setCity(e.target.value)}
+                onChange={(e) => {
+                  const nextCity = e.target.value;
+                  setCity(nextCity);
+                  setRegion(inferRegionFromCity(nextCity));
+                }}
                 className="w-full min-h-[48px] px-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-[15px]"
               >
                 {MALI_CITIES.map((c) => (
@@ -334,6 +383,19 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
                 placeholder="Ex : Kalaban-Coro"
                 className="w-full min-h-[48px] px-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-[15px]"
               />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-sm font-semibold text-[#14221A]">Statut de l’annonce</span>
+              <select
+                value={listingStatus}
+                onChange={(e) => setListingStatus(e.target.value as Exclude<ListingStatus, 'retire'>)}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-[15px]"
+              >
+                <option value="active">{t.statusLabels.active}</option>
+                <option value="en_attente">{t.statusLabels.en_attente}</option>
+                {editingListing && <option value="vendu">{t.statusLabels.vendu}</option>}
+              </select>
             </label>
           </div>
 
@@ -373,7 +435,7 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
                   <span>{uploading ? 'Compression…' : t.addPhoto}</span>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp"
                     multiple
                     onChange={(e) => void handlePhotoUpload(e)}
                     className="hidden"
@@ -458,9 +520,16 @@ export const PublishListingView: React.FC<PublishListingViewProps> = ({
             </button>
             <button
               type="submit"
-              className="flex-1 min-h-[52px] px-6 rounded-xl bg-[#146C43] text-white text-base font-semibold hover:bg-[#0F5333] active:scale-[0.98] transition cursor-pointer"
+              disabled={submitting || uploading}
+              className="flex-1 min-h-[52px] px-6 rounded-xl bg-[#146C43] text-white text-base font-semibold hover:bg-[#0F5333] active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
             >
-              {editingListing ? t.saveChanges : t.publishSubmit}
+              {submitting
+                ? lang === 'bm'
+                  ? 'A bɛ mara…'
+                  : 'Enregistrement…'
+                : editingListing
+                ? t.saveChanges
+                : t.publishSubmit}
             </button>
           </div>
         </form>

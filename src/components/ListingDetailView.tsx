@@ -25,6 +25,7 @@ import {
 import { TRANSLATIONS } from '../i18n';
 import {
   buildWhatsAppUrl,
+  cleanMaliPhone,
   formatFcfa,
   formatMaliPhone,
   formatRelativeDate,
@@ -44,7 +45,7 @@ interface ListingDetailViewProps {
   onBack: () => void;
   onToggleFavorite: (id: string) => void;
   onStartMessage: (listing: AnimalListing) => void;
-  onSubmitReport: (listing: AnimalListing, reason: ReportReason, details: string) => void;
+  onSubmitReport: (listing: AnimalListing, reason: ReportReason, details: string) => Promise<boolean>;
   onOpenListing: (id: string) => void;
   onEditListing: (listing: AnimalListing) => void;
 }
@@ -75,11 +76,13 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
 }) => {
   const t = TRANSLATIONS[lang];
   const [photoIdx, setPhotoIdx] = useState(0);
+  const [failedPhotoIdxs, setFailedPhotoIdxs] = useState<number[]>([]);
   const [copied, setCopied] = useState(false);
   const [showReport, setShowReport] = useState(false);
   const [reportReason, setReportReason] = useState<ReportReason>('espece_protegee');
   const [reportDetails, setReportDetails] = useState('');
   const [reportSent, setReportSent] = useState(false);
+  const [reportSubmitting, setReportSubmitting] = useState(false);
 
   const photos = listing.photos.length > 0 ? listing.photos : [];
   const safeVideoUrl = listing.videoUrl && isSafeHttpUrl(listing.videoUrl) ? listing.videoUrl : null;
@@ -117,19 +120,31 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
     }
   };
 
-  const handleReportSubmit = (e: React.FormEvent) => {
+  const handleReportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSubmitReport(listing, reportReason, reportDetails.trim());
-    setReportSent(true);
-    setTimeout(() => {
-      setShowReport(false);
-      setReportSent(false);
-      setReportDetails('');
-    }, 1500);
+    if (reportSubmitting) return;
+    setReportSubmitting(true);
+    try {
+      const ok = await onSubmitReport(listing, reportReason, reportDetails.trim());
+      if (ok) {
+        setReportSent(true);
+        window.setTimeout(() => {
+          setShowReport(false);
+          setReportSent(false);
+          setReportDetails('');
+        }, 1500);
+      }
+    } finally {
+      setReportSubmitting(false);
+    }
   };
 
-  const sellerPhone = seller?.phone ?? '76421890';
-  const waUrl = buildWhatsAppUrl(sellerPhone, listing.title, listing.priceFcfa, lang);
+  const cleanedPhone = seller?.phone ? cleanMaliPhone(seller.phone) : '';
+  const validSellerPhone = cleanedPhone.length === 8 ? cleanedPhone : null;
+  const isSold = listing.status === 'vendu';
+  const waUrl = validSellerPhone
+    ? buildWhatsAppUrl(validSellerPhone, listing.title, listing.priceFcfa, lang)
+    : null;
 
   return (
     <div className="max-w-7xl mx-auto px-4 md:px-8 pt-5 pb-10 space-y-8">
@@ -171,12 +186,17 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
         <div className="lg:col-span-7 space-y-6">
           <div className="bg-white border border-[#DDE4DD] rounded-2xl overflow-hidden">
             <div className="relative aspect-[4/3] bg-[#E7F3EC]">
-              {photos[photoIdx] ? (
+              {photos[photoIdx] && !failedPhotoIdxs.includes(photoIdx) ? (
                 <img
                   src={photos[photoIdx]}
                   alt={`${listing.title} — photo ${photoIdx + 1}`}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
+                  onError={() =>
+                    setFailedPhotoIdxs((prev) =>
+                      prev.includes(photoIdx) ? prev : [...prev, photoIdx]
+                    )
+                  }
+                  className={`w-full h-full object-cover ${isSold ? 'grayscale opacity-75' : ''}`}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center text-[#146C43] font-display text-2xl font-bold">
@@ -292,6 +312,7 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
                   <dt className="text-[#4A5D52]">{t.location}</dt>
                   <dd className="font-semibold text-[#14221A] mt-0.5">
                     {listing.city}
+                    {listing.region && listing.region !== listing.city ? ` (${listing.region})` : ''}
                     {listing.neighborhood ? `, ${listing.neighborhood}` : ''}
                   </dd>
                 </div>
@@ -350,7 +371,7 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
               </div>
             </div>
 
-            {/* Big Thumb-Friendly Direct Contact Buttons (Phase 1 — no online payment) */}
+            {/* Big Thumb-Friendly Direct Contact Buttons (blocked when sold) */}
             {isOwner ? (
               <button
                 type="button"
@@ -359,25 +380,35 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
               >
                 {t.editListingTitle}
               </button>
+            ) : isSold ? (
+              <div className="p-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-sm font-medium text-[#4A5D52]">
+                {lang === 'bm'
+                  ? 'Bagan in feerera kaban, a tɛ yen tugun.'
+                  : 'Cet animal a déjà été vendu et n’est plus disponible à l’achat.'}
+              </div>
             ) : (
               <div className="space-y-2.5">
-                <a
-                  href={`tel:+223${sellerPhone}`}
-                  className="w-full min-h-[52px] px-5 rounded-xl bg-[#146C43] text-white text-base font-semibold flex items-center justify-center gap-2.5 hover:bg-[#0F5333] active:scale-[0.98] transition"
-                >
-                  <Phone className="w-5 h-5" />
-                  <span>{t.callSeller} · {formatMaliPhone(sellerPhone)}</span>
-                </a>
+                {validSellerPhone && (
+                  <a
+                    href={`tel:+223${validSellerPhone}`}
+                    className="w-full min-h-[52px] px-5 rounded-xl bg-[#146C43] text-white text-base font-semibold flex items-center justify-center gap-2.5 hover:bg-[#0F5333] active:scale-[0.98] transition"
+                  >
+                    <Phone className="w-5 h-5" />
+                    <span>{t.callSeller} · {formatMaliPhone(validSellerPhone)}</span>
+                  </a>
+                )}
 
-                <a
-                  href={waUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full min-h-[52px] px-5 rounded-xl bg-[#168A47] text-white text-base font-semibold flex items-center justify-center gap-2.5 hover:bg-[#12723B] active:scale-[0.98] transition"
-                >
-                  <MessageCircle className="w-5 h-5" />
-                  <span>{t.whatsappSeller}</span>
-                </a>
+                {waUrl && (
+                  <a
+                    href={waUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[52px] px-5 rounded-xl bg-[#168A47] text-white text-base font-semibold flex items-center justify-center gap-2.5 hover:bg-[#12723B] active:scale-[0.98] transition"
+                  >
+                    <MessageCircle className="w-5 h-5" />
+                    <span>{t.whatsappSeller}</span>
+                  </a>
+                )}
 
                 <button
                   type="button"
@@ -387,6 +418,14 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
                   <MessageSquare className="w-4 h-4" />
                   <span>{t.messageSeller}</span>
                 </button>
+
+                {!validSellerPhone && (
+                  <p className="text-xs text-[#4A5D52] leading-relaxed">
+                    {lang === 'bm'
+                      ? 'Feerela ma telefɔni nimɔrɔ bila fɔlɔ. Bataki ci a ma.'
+                      : 'Le vendeur n’a pas affiché de numéro de téléphone. Contactez-le via la messagerie interne.'}
+                  </p>
+                )}
               </div>
             )}
 
@@ -394,10 +433,22 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
             {seller && (
               <div className="pt-5 border-t border-[#F0F4F0] space-y-2">
                 <div className="text-xs font-medium text-[#4A5D52]">{t.seller}</div>
-                <div className="flex items-start justify-between gap-3">
-                  <div>
+                <div className="flex items-start gap-3">
+                  {seller.avatarUrl ? (
+                    <img
+                      src={seller.avatarUrl}
+                      alt={seller.farmName || seller.name}
+                      referrerPolicy="no-referrer"
+                      className="w-11 h-11 rounded-full object-cover border border-[#DDE4DD] shrink-0"
+                    />
+                  ) : (
+                    <div className="w-11 h-11 rounded-full bg-[#E7F3EC] text-[#146C43] font-display font-bold text-sm flex items-center justify-center shrink-0">
+                      {(seller.farmName || seller.name).slice(0, 2).toUpperCase()}
+                    </div>
+                  )}
+                  <div className="min-w-0">
                     <div className="font-display text-base font-bold text-[#14221A] flex items-center gap-1.5">
-                      <span>{seller.farmName || seller.name}</span>
+                      <span className="truncate">{seller.farmName || seller.name}</span>
                       {seller.verified && (
                         <BadgeCheck className="w-5 h-5 text-[#146C43] shrink-0" aria-label={t.verifiedSeller} />
                       )}
@@ -488,7 +539,7 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
                 </p>
               </div>
             ) : (
-              <form onSubmit={handleReportSubmit} className="mt-4 space-y-4">
+              <form onSubmit={(e) => void handleReportSubmit(e)} className="mt-4 space-y-4">
                 <div className="space-y-2">
                   {REPORT_REASONS.map((r) => (
                     <label
@@ -521,9 +572,14 @@ export const ListingDetailView: React.FC<ListingDetailViewProps> = ({
 
                 <button
                   type="submit"
-                  className="w-full min-h-[48px] rounded-xl bg-[#92400E] text-white text-sm font-semibold hover:bg-[#78350F] cursor-pointer"
+                  disabled={reportSubmitting}
+                  className="w-full min-h-[48px] rounded-xl bg-[#92400E] text-white text-sm font-semibold hover:bg-[#78350F] disabled:opacity-50 cursor-pointer"
                 >
-                  {t.send}
+                  {reportSubmitting
+                    ? lang === 'bm'
+                      ? 'A bɛ ci…'
+                      : 'Envoi…'
+                    : t.send}
                 </button>
               </form>
             )}

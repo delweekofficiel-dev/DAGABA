@@ -5,8 +5,10 @@ import {
   AnimalListing,
   FilterState,
   HERO_IMAGE,
+  inferRegionFromCity,
   Language,
   MALI_CITIES,
+  MALI_REGIONS,
   PHASE1_CATEGORIES,
   SellerProfile,
   SexOption,
@@ -29,6 +31,9 @@ interface ExploreViewProps {
   onOpenListing: (id: string) => void;
   onGoPublish: () => void;
   onGoRoadmap: () => void;
+  hasMoreListings?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 export const ExploreView: React.FC<ExploreViewProps> = ({
@@ -44,6 +49,9 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   onOpenListing,
   onGoPublish,
   onGoRoadmap,
+  hasMoreListings = false,
+  loadingMore = false,
+  onLoadMore,
 }) => {
   const t = TRANSLATIONS[lang];
   const [showFilters, setShowFilters] = useState(false);
@@ -58,6 +66,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
+    if (filters.region !== 'all') count++;
     if (filters.city !== 'all') count++;
     if (filters.sex !== 'all') count++;
     if (filters.breed.trim()) count++;
@@ -76,8 +85,10 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     const ageQ = filters.age.trim().toLowerCase();
 
     const list = listings.filter((item) => {
-      if (item.status === 'retire') return false;
+      if (item.status === 'retire' || item.status === 'en_attente') return false;
       if (filters.category !== 'all' && item.category !== filters.category) return false;
+      const itemRegion = item.region ?? inferRegionFromCity(item.city);
+      if (filters.region !== 'all' && itemRegion !== filters.region) return false;
       if (filters.city !== 'all' && item.city !== filters.city) return false;
       if (filters.sex !== 'all' && item.sex !== filters.sex) return false;
       if (filters.vaccinatedOnly && !item.vaccinated) return false;
@@ -86,7 +97,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       if (breedQ && !item.breed.toLowerCase().includes(breedQ)) return false;
       if (ageQ && !item.age.toLowerCase().includes(ageQ)) return false;
       if (q) {
-        const haystack = `${item.title} ${item.breed} ${item.city} ${item.neighborhood ?? ''} ${item.description} ${t.categoryLabels[item.category]}`.toLowerCase();
+        const haystack = `${item.title} ${item.breed} ${itemRegion} ${item.city} ${item.neighborhood ?? ''} ${item.description} ${t.categoryLabels[item.category]}`.toLowerCase();
         if (!haystack.includes(q)) return false;
       }
       return true;
@@ -212,7 +223,21 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
             />
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
+            <select
+              value={filters.region}
+              onChange={(e) => onChangeFilters({ ...filters, region: e.target.value })}
+              aria-label={t.regionLabel}
+              className="min-h-[50px] flex-1 sm:flex-none px-4 rounded-xl bg-white border border-[#DDE4DD] text-sm font-medium text-[#14221A] focus:outline-none focus:ring-2 focus:ring-[#146C43]"
+            >
+              <option value="all">{t.allRegions}</option>
+              {MALI_REGIONS.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+
             <select
               value={filters.city}
               onChange={(e) => onChangeFilters({ ...filters, city: e.target.value })}
@@ -381,6 +406,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           <div className="text-sm font-medium text-[#4A5D52] tabular-nums">
             {t.resultsCount(filteredListings.length)}
             {filters.category !== 'all' ? ` · ${t.categoryLabels[filters.category]}` : ''}
+            {filters.region !== 'all' ? ` · ${filters.region}` : ''}
             {filters.city !== 'all' ? ` · ${filters.city}` : ''}
           </div>
           <select
@@ -397,18 +423,38 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
 
         {/* Listings Grid */}
         {filteredListings.length > 0 ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {filteredListings.map((item) => (
-              <ListingCard
-                key={item.id}
-                listing={item}
-                seller={sellersById.get(item.sellerId)}
-                lang={lang}
-                isFavorite={favorites.includes(item.id)}
-                onOpen={onOpenListing}
-                onToggleFavorite={onToggleFavorite}
-              />
-            ))}
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {filteredListings.map((item) => (
+                <ListingCard
+                  key={item.id}
+                  listing={item}
+                  seller={sellersById.get(item.sellerId)}
+                  lang={lang}
+                  isFavorite={favorites.includes(item.id)}
+                  onOpen={onOpenListing}
+                  onToggleFavorite={onToggleFavorite}
+                />
+              ))}
+            </div>
+            {hasMoreListings && onLoadMore && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="min-h-[48px] px-7 rounded-xl border border-[#DDE4DD] bg-white text-sm font-semibold text-[#146C43] hover:bg-[#E7F3EC] disabled:opacity-50 cursor-pointer"
+                >
+                  {loadingMore
+                    ? lang === 'bm'
+                      ? 'A bɛ na…'
+                      : 'Chargement…'
+                    : lang === 'bm'
+                    ? 'Anɔnsi wɛrɛw lajɛ'
+                    : 'Charger plus d’annonces'}
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="bg-white border border-[#DDE4DD] rounded-2xl p-10 text-center">

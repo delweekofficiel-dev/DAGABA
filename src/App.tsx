@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 import {
   AnimalListing,
@@ -12,6 +12,7 @@ import {
   FilterState,
   Language,
   ListingReport,
+  ListingStatus,
   MigrationResult,
   ReportReason,
   SellerProfile,
@@ -20,6 +21,7 @@ import { TRANSLATIONS } from './i18n';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   adminApproveSeller,
+  adminSetUserSuspended,
   clearLegacyLocalStorage,
   createListingInSupabase,
   createOrOpenConversation,
@@ -28,11 +30,13 @@ import {
   fetchAllProfiles,
   fetchConversations,
   fetchFavorites,
-  fetchListings,
+  fetchListingsPage,
+  fetchManagedListings,
   fetchProfileById,
   fetchReports,
   incrementListingViews,
   inspectLocalMigrationData,
+  LISTINGS_PAGE_SIZE,
   markConversationRead,
   migrateLocalDataToSupabase,
   requestSellerVerification,
@@ -44,6 +48,7 @@ import {
   toggleFavoriteInSupabase,
   updateListingInSupabase,
   updateListingStatus,
+  updateOwnProfile,
 } from './services/supabaseService';
 import {
   loadLanguage,
@@ -57,15 +62,25 @@ import { OfflineBanner } from './components/OfflineBanner';
 import { ExploreView } from './components/ExploreView';
 import { ListingDetailView } from './components/ListingDetailView';
 import { FavoritesView } from './components/FavoritesView';
-import { PublishListingView } from './components/PublishListingView';
 import { AuthMode, AuthView } from './components/AuthView';
-import { MessagesView } from './components/MessagesView';
-import { DashboardView } from './components/DashboardView';
-import { RoadmapView } from './components/RoadmapView';
+
+const PublishListingView = lazy(() =>
+  import('./components/PublishListingView').then((m) => ({ default: m.PublishListingView }))
+);
+const MessagesView = lazy(() =>
+  import('./components/MessagesView').then((m) => ({ default: m.MessagesView }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const RoadmapView = lazy(() =>
+  import('./components/RoadmapView').then((m) => ({ default: m.RoadmapView }))
+);
 
 const DEFAULT_FILTERS: FilterState = {
   query: '',
   category: 'all',
+  region: 'all',
   city: 'all',
   sex: 'all',
   breed: '',
@@ -90,7 +105,10 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [reports, setReports] = useState<ListingReport[]>([]);
   const [loadingData, setLoadingData] = useState<boolean>(isSupabaseConfigured);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [hasMoreListings, setHasMoreListings] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const lastUserLoadRef = useRef<{ uid: string; at: number } | null>(null);
 
   const [view, setView] = useState<AppView>('explore');
   const [authInitialMode, setAuthInitialMode] = useState<AuthMode>('login');
@@ -121,24 +139,69 @@ export default function App() {
 
   const refreshPublicData = useCallback(async () => {
     if (!isSupabaseConfigured) return;
-    const remoteListings = await fetchListings();
+    const { listings: remoteListings, hasMore } = await fetchListingsPage(0, LISTINGS_PAGE_SIZE);
     const sellerIds = Array.from(new Set(remoteListings.map((l) => l.sellerId)));
     const remoteProfiles = await fetchAllProfiles(sellerIds);
     setListings(remoteListings);
+    setHasMoreListings(hasMore);
     setSellers(remoteProfiles);
   }, []);
 
-  const refreshUserData = useCallback(async (userId: string) => {
-    if (!isSupabaseConfigured) return;
+  const handleLoadMoreListings = useCallback(async () => {
+    if (!isSupabaseConfigured || loadingMore || !hasMoreListings) return;
+    setLoadingMore(true);
+    try {
+      const { listings: more, hasMore } = await fetchListingsPage(
+        listings.length,
+        LISTINGS_PAGE_SIZE
+      );
+      setListings((prev) => {
+        const seen = new Set(prev.map((l) => l.id));
+        const combined = [...prev, ...more.filter((l) => !seen.has(l.id))];
+        const allSellerIds = Array.from(new Set(combined.map((l) => l.sellerId)));
+        void fetchAllProfiles(allSellerIds)
+          .then(setSellers)
+          .catch(() => {});
+        return combined;
+      });
+      setHasMoreListings(hasMore);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur chargement des annonces');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [hasMoreListings, listings.length, loadingMore, showToast]);
+
+  const refreshUserData = useCallback(async (userId: string): Promise<SellerProfile | null> => {
+    if (!isSupabaseConfigured) return null;
+    lastUserLoadRef.current = { uid: userId, at: Date.now() };
     const profile = await fetchProfileById(userId);
     setCurrentUser(profile);
+    if (!profile) {
+      setFavorites([]);
+      setConversations([]);
+      setReports([]);
+      setAdminProfiles([]);
+      return null;
+    }
     const [userFavs, userConvs] = await Promise.all([
       fetchFavorites(userId),
       fetchConversations(),
     ]);
     setFavorites(userFavs);
     setConversations(userConvs);
-    if (profile?.role === 'admin') {
+    if (profile.role === 'seller' || profile.role === 'admin') {
+      const managed = await fetchManagedListings(userId, profile.role === 'admin');
+      setListings((prev) => {
+        const map = new Map<string, AnimalListing>();
+        prev.forEach((l) => map.set(l.id, l));
+        managed.forEach((l) => map.set(l.id, l));
+        return Array.from(map.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+      });
+    }
+    if (profile.role === 'admin') {
       const [adminReports, allProfiles] = await Promise.all([
         fetchReports(),
         fetchAdminProfiles(),
@@ -149,6 +212,7 @@ export default function App() {
       setReports([]);
       setAdminProfiles([]);
     }
+    return profile;
   }, []);
 
   // Bootstrap Supabase session & data
@@ -186,6 +250,7 @@ export default function App() {
         return;
       }
       if (!session?.user) {
+        lastUserLoadRef.current = null;
         setCurrentUser(null);
         setAdminProfiles([]);
         setFavorites([]);
@@ -193,23 +258,36 @@ export default function App() {
         setReports([]);
         return;
       }
-      void refreshUserData(session.user.id).catch((err) => {
-        showToast(err instanceof Error ? err.message : 'Erreur session');
-      });
-    });
-
-    const unsubscribeMessages = subscribeToMessages(() => {
-      void fetchConversations()
-        .then(setConversations)
-        .catch(() => {});
+      const uid = session.user.id;
+      const last = lastUserLoadRef.current;
+      // Avoid duplicate DB loads fired immediately after init() or handleAuthenticated()
+      if (last && last.uid === uid && Date.now() - last.at < 1500) {
+        return;
+      }
+      // Defer Supabase DB queries outside the auth callback to prevent auth-lock contention
+      window.setTimeout(() => {
+        void refreshUserData(uid).catch((err) => {
+          showToast(err instanceof Error ? err.message : 'Erreur session');
+        });
+      }, 0);
     });
 
     return () => {
       mounted = false;
       authListener.subscription.unsubscribe();
-      unsubscribeMessages();
     };
   }, [refreshPublicData, refreshUserData, showToast]);
+
+  // Subscribe to Realtime messages ONLY when a user is signed in
+  useEffect(() => {
+    if (!isSupabaseConfigured || !currentUser) return;
+    const unsubscribeMessages = subscribeToMessages(() => {
+      void fetchConversations()
+        .then(setConversations)
+        .catch(() => {});
+    });
+    return unsubscribeMessages;
+  }, [currentUser]);
 
   const unreadCount = useMemo(() => {
     if (!currentUser) return 0;
@@ -233,6 +311,11 @@ export default function App() {
         setView('dashboard');
         return;
       }
+      if (currentUser && currentUser.suspended) {
+        showToast('Votre compte est suspendu par la modération.');
+        setView('dashboard');
+        return;
+      }
       setEditingListing(null);
     }
     setView(next);
@@ -243,8 +326,10 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
     setView('detail');
     if (isSupabaseConfigured) {
-      void incrementListingViews(id).then(() => {
-        setListings((prev) => prev.map((l) => (l.id === id ? { ...l, views: l.views + 1 } : l)));
+      void incrementListingViews(id).then((bumped) => {
+        if (bumped) {
+          setListings((prev) => prev.map((l) => (l.id === id ? { ...l, views: l.views + 1 } : l)));
+        }
       });
     }
   };
@@ -291,7 +376,13 @@ export default function App() {
 
   const handleAuthenticated = async (userId: string) => {
     try {
-      await Promise.all([refreshPublicData(), refreshUserData(userId)]);
+      const [, profile] = await Promise.all([refreshPublicData(), refreshUserData(userId)]);
+      if (!profile) {
+        showToast(
+          'Compte créé, mais le profil n’est pas encore disponible. Vérifiez le trigger handle_new_user dans Supabase.'
+        );
+        return;
+      }
       if (pendingMessageListing) {
         const listing = pendingMessageListing;
         setPendingMessageListing(null);
@@ -316,13 +407,25 @@ export default function App() {
   };
 
   const handleSaveListing = async (
-    data: Omit<AnimalListing, 'id' | 'views' | 'createdAt' | 'updatedAt' | 'status' | 'sellerId'>,
+    data: Omit<AnimalListing, 'id' | 'views' | 'createdAt' | 'updatedAt' | 'status' | 'sellerId'> & {
+      status?: Exclude<ListingStatus, 'retire'>;
+    },
     editingId?: string
-  ) => {
-    if (!currentUser || !isSupabaseConfigured) return;
+  ): Promise<boolean> => {
+    if (!currentUser || !isSupabaseConfigured) return false;
+    if (currentUser.suspended) {
+      showToast('Votre compte est suspendu.');
+      return false;
+    }
     try {
       if (editingId) {
-        const updated = await updateListingInSupabase(editingId, currentUser.id, data);
+        const previous = listings.find((l) => l.id === editingId)?.photos ?? [];
+        const updated = await updateListingInSupabase(
+          editingId,
+          currentUser.id,
+          data,
+          previous
+        );
         setListings((prev) => prev.map((l) => (l.id === editingId ? updated : l)));
         setEditingListing(null);
         setSelectedListingId(editingId);
@@ -331,24 +434,31 @@ export default function App() {
       } else {
         const created = await createListingInSupabase(currentUser.id, data);
         setListings((prev) => [created, ...prev]);
+        setSellers((prev) =>
+          prev.some((s) => s.id === currentUser.id) ? prev : [currentUser, ...prev]
+        );
         setSelectedListingId(created.id);
         setView('detail');
         showToast('Annonce publiée dans Supabase');
       }
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur lors de la sauvegarde');
+      return false;
     }
   };
 
-  const handleSendMessage = async (conversationId: string, text: string) => {
-    if (!currentUser) return;
+  const handleSendMessage = async (conversationId: string, text: string): Promise<boolean> => {
+    if (!currentUser) return false;
     const conv = conversations.find((c) => c.id === conversationId);
-    if (!conv) return;
+    if (!conv) return false;
     try {
       await sendMessageInSupabase(conversationId, currentUser.id, text, conv.buyerId === currentUser.id);
       setConversations(await fetchConversations());
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur envoi message');
+      return false;
     }
   };
 
@@ -372,11 +482,15 @@ export default function App() {
     });
   };
 
-  const handleSubmitReport = async (listing: AnimalListing, reason: ReportReason, details: string) => {
+  const handleSubmitReport = async (
+    listing: AnimalListing,
+    reason: ReportReason,
+    details: string
+  ): Promise<boolean> => {
     if (!currentUser) {
       showToast('Connectez-vous pour signaler une annonce.');
       setView('auth');
-      return;
+      return false;
     }
     try {
       await submitReportInSupabase(listing.id, currentUser.id, reason, details);
@@ -384,8 +498,10 @@ export default function App() {
         setReports(await fetchReports());
       }
       showToast('Signalement envoyé');
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur signalement');
+      return false;
     }
   };
 
@@ -429,6 +545,19 @@ export default function App() {
     }
   };
 
+  const handleToggleSuspendUser = async (userId: string, suspended: boolean) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    try {
+      await adminSetUserSuspended(userId, suspended);
+      setAdminProfiles((prev) =>
+        prev.map((u) => (u.id === userId ? { ...u, suspended } : u))
+      );
+      showToast(suspended ? 'Compte suspendu' : 'Compte réactivé');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur modération');
+    }
+  };
+
   const handleToggleSold = async (id: string) => {
     const item = listings.find((l) => l.id === id);
     if (!item) return;
@@ -441,13 +570,46 @@ export default function App() {
     }
   };
 
-  const handleDeleteListing = async (id: string) => {
+  const handleChangeStatus = async (id: string, status: Exclude<ListingStatus, 'retire'>) => {
     try {
-      await deleteListingInSupabase(id);
+      await updateListingStatus(id, status);
+      setListings((prev) => prev.map((l) => (l.id === id ? { ...l, status } : l)));
+      showToast(`Statut mis à jour : ${t.statusLabels[status]}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur mise à jour du statut');
+    }
+  };
+
+  const handleDeleteListing = async (id: string) => {
+    const item = listings.find((l) => l.id === id);
+    try {
+      await deleteListingInSupabase(id, item?.sellerId, item?.photos ?? []);
       setListings((prev) => prev.filter((l) => l.id !== id));
       showToast('Annonce supprimée');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur suppression');
+    }
+  };
+
+  const handleUpdateProfile = async (patch: {
+    name: string;
+    farmName: string;
+    avatarUrl?: string;
+    phone: string;
+    city: string;
+    neighborhood: string;
+  }): Promise<boolean> => {
+    if (!currentUser) return false;
+    try {
+      const updated = await updateOwnProfile(currentUser.id, patch);
+      setCurrentUser(updated);
+      setSellers((prev) => prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)));
+      setAdminProfiles((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      showToast('Profil mis à jour');
+      return true;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur mise à jour profil');
+      return false;
     }
   };
 
@@ -539,14 +701,34 @@ export default function App() {
             <p className="text-sm font-medium text-[#991B1B]">{loadError}</p>
             <button
               type="button"
-              onClick={() => void refreshPublicData()}
+              onClick={() => {
+                setLoadError(null);
+                setLoadingData(true);
+                void refreshPublicData()
+                  .then(async () => {
+                    if (supabase) {
+                      const { data } = await supabase.auth.getSession();
+                      if (data.session?.user) await refreshUserData(data.session.user.id);
+                    }
+                  })
+                  .catch((err) => {
+                    setLoadError(err instanceof Error ? err.message : 'Erreur de chargement Supabase.');
+                  })
+                  .finally(() => setLoadingData(false));
+              }}
               className="min-h-[44px] px-5 rounded-xl bg-[#146C43] text-white text-sm font-semibold cursor-pointer"
             >
               Réessayer
             </button>
           </div>
         ) : (
-          <>
+          <Suspense
+            fallback={
+              <div className="max-w-7xl mx-auto px-4 md:px-8 py-16 text-center text-sm text-[#4A5D52]">
+                Chargement…
+              </div>
+            }
+          >
             {view === 'explore' && (
               <ExploreView
                 listings={listings}
@@ -561,6 +743,9 @@ export default function App() {
                 onOpenListing={handleOpenListing}
                 onGoPublish={() => navigate('publish')}
                 onGoRoadmap={() => navigate('roadmap')}
+                hasMoreListings={hasMoreListings}
+                loadingMore={loadingMore}
+                onLoadMore={() => void handleLoadMoreListings()}
               />
             )}
 
@@ -577,7 +762,7 @@ export default function App() {
                 onBack={() => setView('explore')}
                 onToggleFavorite={(id) => void handleToggleFavorite(id)}
                 onStartMessage={(l) => void handleStartMessage(l)}
-                onSubmitReport={(l, reason, details) => void handleSubmitReport(l, reason, details)}
+                onSubmitReport={(l, reason, details) => handleSubmitReport(l, reason, details)}
                 onOpenListing={handleOpenListing}
                 onEditListing={(l) => {
                   setEditingListing(l);
@@ -629,7 +814,7 @@ export default function App() {
                   setEditingListing(null);
                   setView(selectedListing ? 'detail' : 'explore');
                 }}
-                onSave={(data, eid) => void handleSaveListing(data, eid)}
+                onSave={(data, eid) => handleSaveListing(data, eid)}
               />
             )}
 
@@ -640,7 +825,7 @@ export default function App() {
                 conversations={conversations}
                 activeConversationId={activeConversationId}
                 onSelectConversation={handleSelectConversation}
-                onSendMessage={(cid, txt) => void handleSendMessage(cid, txt)}
+                onSendMessage={(cid, txt) => handleSendMessage(cid, txt)}
                 onOpenListing={handleOpenListing}
               />
             )}
@@ -668,11 +853,14 @@ export default function App() {
                 }}
                 onOpenListing={handleOpenListing}
                 onToggleSold={(id) => void handleToggleSold(id)}
+                onChangeStatus={(id, st) => void handleChangeStatus(id, st)}
                 onDelete={(id) => void handleDeleteListing(id)}
                 onRequestVerification={() => void handleRequestVerification()}
                 onApproveSeller={(sid) => void handleApproveSeller(sid)}
+                onToggleSuspendUser={(uid, susp) => void handleToggleSuspendUser(uid, susp)}
                 onResolveReport={(rid) => void handleResolveReport(rid)}
                 onRemoveReportedListing={(rep) => void handleRemoveReportedListing(rep)}
+                onUpdateProfile={(patch) => handleUpdateProfile(patch)}
                 onLogout={() => void handleLogout()}
                 onGoRoadmap={() => navigate('roadmap')}
               />
@@ -681,7 +869,7 @@ export default function App() {
             {view === 'roadmap' && (
               <RoadmapView lang={lang} onBack={() => setView('explore')} />
             )}
-          </>
+          </Suspense>
         )}
       </main>
 

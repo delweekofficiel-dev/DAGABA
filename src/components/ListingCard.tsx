@@ -77,10 +77,15 @@ export const ListingCard: React.FC<ListingCardProps> = ({
           />
         </button>
 
-        {/* Single sold overlay only when actually sold */}
+        {/* Single status overlay when sold or pending */}
         {listing.status === 'vendu' && (
           <div className="absolute bottom-3 left-3 bg-[#14221A]/85 text-white text-xs font-semibold px-3 py-1 rounded-md">
             {t.soldBadge}
+          </div>
+        )}
+        {listing.status === 'en_attente' && (
+          <div className="absolute bottom-3 left-3 bg-[#92400E]/90 text-white text-xs font-semibold px-3 py-1 rounded-md">
+            {t.statusLabels.en_attente}
           </div>
         )}
       </div>

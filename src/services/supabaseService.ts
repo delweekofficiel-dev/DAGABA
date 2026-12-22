@@ -4,6 +4,7 @@ import {
   AnimalListing,
   ChatMessage,
   Conversation,
+  inferRegionFromCity,
   Language,
   ListingReport,
   ListingStatus,
@@ -34,11 +35,13 @@ interface DbProfile {
   role: UserRole;
   name: string;
   farm_name: string | null;
+  avatar_url?: string | null;
   phone: string;
   city: string;
   neighborhood: string | null;
   verified: boolean;
   verification_pending: boolean;
+  suspended?: boolean | null;
   created_at: string;
 }
 
@@ -54,6 +57,7 @@ interface DbListing {
   sale_mode: SaleMode;
   quantity: number;
   price_fcfa: number;
+  region?: string | null;
   city: string;
   neighborhood: string | null;
   description: string;
@@ -106,11 +110,13 @@ function mapProfile(row: DbProfile): SellerProfile {
     role: row.role,
     name: row.name,
     farmName: row.farm_name ?? undefined,
+    avatarUrl: row.avatar_url ?? undefined,
     phone: row.phone,
     city: row.city,
     neighborhood: row.neighborhood ?? undefined,
     verified: row.verified,
     verificationPending: row.verification_pending,
+    suspended: Boolean(row.suspended),
     memberSince: row.created_at,
   };
 }
@@ -128,6 +134,7 @@ function mapListing(row: DbListing): AnimalListing {
     saleMode: row.sale_mode,
     quantity: row.quantity,
     priceFcfa: row.price_fcfa,
+    region: row.region ?? inferRegionFromCity(row.city),
     city: row.city,
     neighborhood: row.neighborhood ?? undefined,
     description: row.description,
@@ -269,7 +276,8 @@ interface DbPublicSellerProfile {
   id: string;
   name: string;
   farm_name: string | null;
-  phone: string;
+  avatar_url?: string | null;
+  phone?: string;
   city: string;
   neighborhood: string | null;
   verified: boolean;
@@ -282,7 +290,8 @@ function mapPublicSellerProfile(row: DbPublicSellerProfile): SellerProfile {
     role: 'seller',
     name: row.name,
     farmName: row.farm_name ?? undefined,
-    phone: row.phone,
+    avatarUrl: row.avatar_url ?? undefined,
+    phone: row.phone ?? '',
     city: row.city,
     neighborhood: row.neighborhood ?? undefined,
     verified: row.verified,
@@ -292,6 +301,13 @@ function mapPublicSellerProfile(row: DbPublicSellerProfile): SellerProfile {
 }
 
 let warnedMissingSellerView = false;
+
+function isMissingColumnError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  if (error.code === '42703' || error.code === 'PGRST204') return true;
+  const msg = (error.message ?? '').toLowerCase();
+  return msg.includes('column') && msg.includes('does not exist');
+}
 
 function isMissingSellerViewError(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
@@ -303,16 +319,40 @@ function isMissingSellerViewError(error: { code?: string; message?: string } | n
 /** Public storefront seller cards only (excludes buyer phones, roles, and pending flags). */
 export async function fetchAllProfiles(sellerIds?: string[]): Promise<SellerProfile[]> {
   const client = requireClient();
-  const { data, error } = await client
+  if (sellerIds && sellerIds.length === 0) {
+    return [];
+  }
+
+  let viewQuery = client
     .from('public_seller_profiles')
-    .select('id, name, farm_name, phone, city, neighborhood, verified, created_at')
+    .select('id, name, farm_name, avatar_url, phone, city, neighborhood, verified, created_at')
     .order('created_at', { ascending: false });
+  if (sellerIds && sellerIds.length > 0) {
+    viewQuery = viewQuery.in('id', sellerIds);
+  }
+  const { data, error } = await viewQuery;
 
   if (!error) {
     return (data as DbPublicSellerProfile[]).map(mapPublicSellerProfile);
   }
 
-  // Temporary compatibility until supabase/migrations/002_dagaba_security_fixes.sql is executed.
+  // Compatibility if public_seller_profiles exists from an earlier version without avatar_url
+  if (isMissingColumnError(error)) {
+    let legacyViewQuery = client
+      .from('public_seller_profiles')
+      .select('id, name, farm_name, phone, city, neighborhood, verified, created_at')
+      .order('created_at', { ascending: false });
+    if (sellerIds && sellerIds.length > 0) {
+      legacyViewQuery = legacyViewQuery.in('id', sellerIds);
+    }
+    const legacyRes = await legacyViewQuery;
+    if (!legacyRes.error) {
+      return (legacyRes.data as DbPublicSellerProfile[]).map(mapPublicSellerProfile);
+    }
+  }
+
+  // Privacy-safe compatibility until supabase/migrations/002_dagaba_security_fixes.sql is executed:
+  // NEVER fetch phone numbers from public.profiles in the fallback, and strictly scope to displayed sellerIds.
   if (isMissingSellerViewError(error)) {
     if (!warnedMissingSellerView) {
       warnedMissingSellerView = true;
@@ -320,33 +360,44 @@ export async function fetchAllProfiles(sellerIds?: string[]): Promise<SellerProf
         'Dagaba: vue public.public_seller_profiles absente. Exécutez supabase/migrations/002_dagaba_security_fixes.sql dans Supabase SQL Editor.'
       );
     }
-    if (sellerIds && sellerIds.length === 0) {
+    if (!sellerIds || sellerIds.length === 0) {
       return [];
     }
-    let query = client
+    const fallback = await client
       .from('profiles')
-      .select('id, name, farm_name, phone, city, neighborhood, verified, created_at')
+      .select('id, name, farm_name, city, neighborhood, verified, created_at')
+      .in('id', sellerIds)
       .order('created_at', { ascending: false });
-    if (sellerIds && sellerIds.length > 0) {
-      query = query.in('id', sellerIds);
+    if (fallback.error) {
+      return [];
     }
-    const fallback = await query;
-    if (fallback.error) throw fallback.error;
-    return (fallback.data as DbPublicSellerProfile[]).map(mapPublicSellerProfile);
+    return (fallback.data as DbPublicSellerProfile[]).map((row) =>
+      mapPublicSellerProfile({ ...row, phone: '' })
+    );
   }
 
   throw error;
 }
 
-/** Admin-only query backed by RLS (public.is_admin()) to review pending verifications. */
+/** Admin-only query backed by RLS (public.is_admin()) to review accounts and verifications. */
 export async function fetchAdminProfiles(): Promise<SellerProfile[]> {
   const client = requireClient();
   const { data, error } = await client
     .from('profiles')
-    .select('id, role, name, farm_name, phone, city, neighborhood, verified, verification_pending, created_at')
+    .select('id, role, name, farm_name, avatar_url, phone, city, neighborhood, verified, verification_pending, suspended, created_at')
     .order('created_at', { ascending: false });
-  if (error) throw error;
-  return (data as DbProfile[]).map(mapProfile);
+  if (!error) {
+    return (data as DbProfile[]).map(mapProfile);
+  }
+  if (isMissingColumnError(error)) {
+    const legacy = await client
+      .from('profiles')
+      .select('id, role, name, farm_name, phone, city, neighborhood, verified, verification_pending, created_at')
+      .order('created_at', { ascending: false });
+    if (legacy.error) throw legacy.error;
+    return (legacy.data as DbProfile[]).map(mapProfile);
+  }
+  throw error;
 }
 
 export async function requestSellerVerification(userId: string): Promise<void> {
@@ -367,9 +418,32 @@ export async function adminApproveSeller(sellerId: string): Promise<void> {
   if (error) throw error;
 }
 
+export async function adminSetUserSuspended(userId: string, suspended: boolean): Promise<void> {
+  const client = requireClient();
+  const { error } = await client
+    .from('profiles')
+    .update({ suspended })
+    .eq('id', userId);
+  if (error) {
+    if (isMissingColumnError(error)) {
+      throw new Error(
+        'La colonne « suspended » manque encore dans Supabase. Exécutez d’abord la migration 002_dagaba_security_fixes.sql.'
+      );
+    }
+    throw error;
+  }
+}
+
 export async function updateOwnProfile(
   userId: string,
-  patch: { name?: string; farmName?: string; phone?: string; city?: string; neighborhood?: string }
+  patch: {
+    name?: string;
+    farmName?: string;
+    avatarUrl?: string;
+    phone?: string;
+    city?: string;
+    neighborhood?: string;
+  }
 ): Promise<SellerProfile> {
   const client = requireClient();
   const payload: Record<string, string | null> = {};
@@ -378,6 +452,16 @@ export async function updateOwnProfile(
   if (patch.phone !== undefined) payload.phone = cleanMaliPhone(patch.phone);
   if (patch.city !== undefined) payload.city = patch.city;
   if (patch.neighborhood !== undefined) payload.neighborhood = patch.neighborhood.trim() || null;
+  if (patch.avatarUrl !== undefined) {
+    const trimmed = patch.avatarUrl.trim();
+    if (!trimmed) {
+      payload.avatar_url = null;
+    } else if (trimmed.startsWith('data:image/')) {
+      payload.avatar_url = await uploadAvatarPhoto(userId, trimmed);
+    } else {
+      payload.avatar_url = trimmed;
+    }
+  }
 
   const { data, error } = await client
     .from('profiles')
@@ -385,7 +469,14 @@ export async function updateOwnProfile(
     .eq('id', userId)
     .select('*')
     .single();
-  if (error) throw error;
+  if (error) {
+    if (isMissingColumnError(error) && 'avatar_url' in payload) {
+      throw new Error(
+        'La photo de profil nécessite la migration SQL 002_dagaba_security_fixes.sql dans Supabase.'
+      );
+    }
+    throw error;
+  }
   return mapProfile(data as DbProfile);
 }
 
@@ -442,14 +533,69 @@ export async function uploadListingPhoto(userId: string, source: Blob | string):
   return data.publicUrl;
 }
 
-/** Ensures any data: URLs in photos[] are uploaded to Supabase Storage before saving */
+export async function uploadAvatarPhoto(userId: string, dataUrl: string): Promise<string> {
+  const client = requireClient();
+  const { blob, ext } = dataUrlToBlob(dataUrl);
+  if (blob.size > 2 * 1024 * 1024) {
+    throw new Error('La photo de profil doit faire moins de 2 Mo.');
+  }
+  const filename = `${userId}/avatar-${crypto.randomUUID()}.${ext}`;
+  const { error } = await client.storage.from(PHOTO_BUCKET).upload(filename, blob, {
+    contentType: blob.type || 'image/jpeg',
+    cacheControl: '31536000',
+    upsert: false,
+  });
+  if (error) throw error;
+  const { data } = client.storage.from(PHOTO_BUCKET).getPublicUrl(filename);
+  return data.publicUrl;
+}
+
+function extractStoragePath(url: string, ownerId: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const marker = `/storage/v1/object/public/${PHOTO_BUCKET}/`;
+    const idx = parsed.pathname.indexOf(marker);
+    if (idx === -1) return null;
+    const relativePath = decodeURIComponent(parsed.pathname.slice(idx + marker.length));
+    // Only delete files strictly inside the owner's own folder
+    if (!relativePath.startsWith(`${ownerId}/`)) return null;
+    return relativePath;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteStoragePhotos(urls: string[], ownerId: string): Promise<void> {
+  const client = requireClient();
+  const paths = urls
+    .map((url) => extractStoragePath(url, ownerId))
+    .filter((p): p is string => Boolean(p));
+  if (paths.length === 0) return;
+
+  const { error } = await client.storage.from(PHOTO_BUCKET).remove(paths);
+  if (error) {
+    console.warn('Dagaba: nettoyage photos Storage ignoré:', error.message);
+  }
+}
+
+/** Validates photo URLs and ensures any data: URLs are uploaded to Supabase Storage before saving */
 export async function resolveListingPhotos(userId: string, photos: string[]): Promise<string[]> {
   const results: string[] = [];
   for (const photo of photos.slice(0, 4)) {
-    if (photo.startsWith('data:image/')) {
-      results.push(await uploadListingPhoto(userId, photo));
-    } else if (photo.startsWith('https://') || photo.startsWith('http://') || photo.startsWith('/src/assets/')) {
-      results.push(photo);
+    const trimmed = photo.trim();
+    if (trimmed.startsWith('data:image/')) {
+      results.push(await uploadListingPhoto(userId, trimmed));
+    } else if (trimmed.startsWith('/src/assets/')) {
+      results.push(trimmed);
+    } else {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          results.push(trimmed);
+        }
+      } catch {
+        // Ignore invalid URLs
+      }
     }
   }
   return results;
@@ -457,21 +603,55 @@ export async function resolveListingPhotos(userId: string, photos: string[]): Pr
 
 /* ---------- Listings ---------- */
 
-export async function fetchListings(): Promise<AnimalListing[]> {
+export const LISTINGS_PAGE_SIZE = 24;
+
+export async function fetchListingsPage(
+  offset = 0,
+  limit = LISTINGS_PAGE_SIZE
+): Promise<{ listings: AnimalListing[]; hasMore: boolean }> {
   const client = requireClient();
   const { data, error } = await client
     .from('listings')
     .select('*')
-    .neq('status', 'retire')
-    .order('created_at', { ascending: false });
+    .in('status', ['active', 'vendu'])
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit);
   if (error) throw error;
-  return (data as DbListing[]).map(mapListing);
+  const rows = (data as DbListing[]) ?? [];
+  const hasMore = rows.length > limit;
+  return {
+    listings: rows.slice(0, limit).map(mapListing),
+    hasMore,
+  };
+}
+
+export async function fetchManagedListings(userId: string, isAdmin: boolean): Promise<AnimalListing[]> {
+  const client = requireClient();
+  let query = client
+    .from('listings')
+    .select('*')
+    .neq('status', 'retire')
+    .order('created_at', { ascending: false })
+    .limit(200);
+  if (!isAdmin) {
+    query = query.eq('seller_id', userId);
+  }
+  const { data, error } = await query;
+  if (error) throw error;
+  return ((data as DbListing[]) ?? []).map(mapListing);
+}
+
+export async function fetchListings(): Promise<AnimalListing[]> {
+  const page = await fetchListingsPage(0, 200);
+  return page.listings;
 }
 
 export type ListingWriteInput = Omit<
   AnimalListing,
   'id' | 'views' | 'createdAt' | 'updatedAt' | 'status' | 'sellerId'
->;
+> & {
+  status?: Exclude<ListingStatus, 'retire'>;
+};
 
 export async function createListingInSupabase(
   sellerId: string,
@@ -480,68 +660,106 @@ export async function createListingInSupabase(
   const client = requireClient();
   const uploadedPhotos = await resolveListingPhotos(sellerId, input.photos);
 
-  const { data, error } = await client
+  const basePayload = {
+    seller_id: sellerId,
+    category: input.category,
+    title: input.title,
+    breed: input.breed,
+    age: input.age,
+    sex: input.sex,
+    weight_kg: input.weightKg ?? null,
+    sale_mode: input.saleMode,
+    quantity: input.quantity,
+    price_fcfa: input.priceFcfa,
+    city: input.city,
+    neighborhood: input.neighborhood ?? null,
+    description: input.description,
+    photos: uploadedPhotos,
+    video_url: input.videoUrl ?? null,
+    vaccinated: input.vaccinated,
+    vet_certificate: input.vetCertificate,
+    legal_confirmed: true,
+    status: input.status ?? 'active',
+  };
+
+  const withRegion = await client
     .from('listings')
-    .insert({
-      seller_id: sellerId,
-      category: input.category,
-      title: input.title,
-      breed: input.breed,
-      age: input.age,
-      sex: input.sex,
-      weight_kg: input.weightKg ?? null,
-      sale_mode: input.saleMode,
-      quantity: input.quantity,
-      price_fcfa: input.priceFcfa,
-      city: input.city,
-      neighborhood: input.neighborhood ?? null,
-      description: input.description,
-      photos: uploadedPhotos,
-      video_url: input.videoUrl ?? null,
-      vaccinated: input.vaccinated,
-      vet_certificate: input.vetCertificate,
-      legal_confirmed: true,
-      status: 'active',
-    })
+    .insert({ ...basePayload, region: input.region ?? inferRegionFromCity(input.city) })
     .select('*')
     .single();
-  if (error) throw error;
-  return mapListing(data as DbListing);
+  if (!withRegion.error) {
+    return mapListing(withRegion.data as DbListing);
+  }
+
+  if (isMissingColumnError(withRegion.error)) {
+    const legacy = await client.from('listings').insert(basePayload).select('*').single();
+    if (legacy.error) throw legacy.error;
+    return mapListing(legacy.data as DbListing);
+  }
+  throw withRegion.error;
 }
 
 export async function updateListingInSupabase(
   listingId: string,
   ownerId: string,
-  input: ListingWriteInput
+  input: ListingWriteInput,
+  previousPhotos: string[] = []
 ): Promise<AnimalListing> {
   const client = requireClient();
   const uploadedPhotos = await resolveListingPhotos(ownerId, input.photos);
 
-  const { data, error } = await client
+  const basePayload: Record<string, unknown> = {
+    category: input.category,
+    title: input.title,
+    breed: input.breed,
+    age: input.age,
+    sex: input.sex,
+    weight_kg: input.weightKg ?? null,
+    sale_mode: input.saleMode,
+    quantity: input.quantity,
+    price_fcfa: input.priceFcfa,
+    city: input.city,
+    neighborhood: input.neighborhood ?? null,
+    description: input.description,
+    photos: uploadedPhotos,
+    video_url: input.videoUrl ?? null,
+    vaccinated: input.vaccinated,
+    vet_certificate: input.vetCertificate,
+  };
+  if (input.status) {
+    basePayload.status = input.status;
+  }
+
+  const withRegion = await client
     .from('listings')
-    .update({
-      category: input.category,
-      title: input.title,
-      breed: input.breed,
-      age: input.age,
-      sex: input.sex,
-      weight_kg: input.weightKg ?? null,
-      sale_mode: input.saleMode,
-      quantity: input.quantity,
-      price_fcfa: input.priceFcfa,
-      city: input.city,
-      neighborhood: input.neighborhood ?? null,
-      description: input.description,
-      photos: uploadedPhotos,
-      video_url: input.videoUrl ?? null,
-      vaccinated: input.vaccinated,
-      vet_certificate: input.vetCertificate,
-    })
+    .update({ ...basePayload, region: input.region ?? inferRegionFromCity(input.city) })
     .eq('id', listingId)
     .select('*')
     .single();
-  if (error) throw error;
-  return mapListing(data as DbListing);
+
+  let saved: DbListing;
+  if (!withRegion.error) {
+    saved = withRegion.data as DbListing;
+  } else if (isMissingColumnError(withRegion.error)) {
+    const legacy = await client
+      .from('listings')
+      .update(basePayload)
+      .eq('id', listingId)
+      .select('*')
+      .single();
+    if (legacy.error) throw legacy.error;
+    saved = legacy.data as DbListing;
+  } else {
+    throw withRegion.error;
+  }
+
+  // Clean up removed photos from Storage without failing the saved update
+  const removed = previousPhotos.filter((p) => !uploadedPhotos.includes(p));
+  if (removed.length > 0) {
+    void deleteStoragePhotos(removed, ownerId);
+  }
+
+  return mapListing(saved);
 }
 
 export async function updateListingStatus(listingId: string, status: ListingStatus): Promise<void> {
@@ -553,15 +771,31 @@ export async function updateListingStatus(listingId: string, status: ListingStat
   if (error) throw error;
 }
 
-export async function deleteListingInSupabase(listingId: string): Promise<void> {
+export async function deleteListingInSupabase(
+  listingId: string,
+  ownerId?: string,
+  photos: string[] = []
+): Promise<void> {
   const client = requireClient();
   const { error } = await client.from('listings').delete().eq('id', listingId);
   if (error) throw error;
+
+  if (ownerId && photos.length > 0) {
+    void deleteStoragePhotos(photos, ownerId);
+  }
 }
 
-export async function incrementListingViews(listingId: string): Promise<void> {
+export async function incrementListingViews(listingId: string): Promise<boolean> {
   const client = requireClient();
-  await client.rpc('increment_listing_views', { p_listing_id: listingId });
+  try {
+    const key = `dagaba_viewed_${listingId}`;
+    if (sessionStorage.getItem(key)) return false;
+    sessionStorage.setItem(key, '1');
+  } catch {
+    // sessionStorage unavailable; proceed once
+  }
+  const { error } = await client.rpc('increment_listing_views', { p_listing_id: listingId });
+  return !error;
 }
 
 /* ---------- Favorites ---------- */
@@ -641,6 +875,13 @@ export async function fetchConversations(): Promise<Conversation[]> {
   });
 }
 
+function isMissingRpcError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  if (error.code === 'PGRST202' || error.code === '42883') return true;
+  const msg = (error.message ?? '').toLowerCase();
+  return msg.includes('could not find the function') || msg.includes('does not exist');
+}
+
 export async function createOrOpenConversation(
   listing: AnimalListing,
   buyerId: string,
@@ -648,15 +889,39 @@ export async function createOrOpenConversation(
 ): Promise<string> {
   const client = requireClient();
 
-  const { data: existing } = await client
+  if (listing.sellerId === buyerId) {
+    throw new Error('Vous ne pouvez pas vous envoyer un message sur votre propre annonce.');
+  }
+
+  // Try atomic PostgreSQL RPC first (prevents duplicates & orphan empty conversations)
+  const rpcRes = await client.rpc('create_conversation_with_message', {
+    p_listing_id: listing.id,
+    p_body: initialMessage.trim(),
+  });
+
+  if (!rpcRes.error && typeof rpcRes.data === 'string') {
+    return rpcRes.data;
+  }
+
+  if (rpcRes.error && !isMissingRpcError(rpcRes.error)) {
+    throw rpcRes.error;
+  }
+
+  // Safe fallback if migration 002 RPC has not been applied yet
+  const { data: existing, error: existingError } = await client
     .from('conversations')
     .select('id')
     .eq('listing_id', listing.id)
     .eq('buyer_id', buyerId)
     .maybeSingle();
+  if (existingError) throw existingError;
 
   if (existing?.id) {
     return existing.id as string;
+  }
+
+  if (listing.status !== 'active') {
+    throw new Error('Cette annonce n’est plus disponible.');
   }
 
   const { data: created, error } = await client
@@ -670,15 +935,29 @@ export async function createOrOpenConversation(
     })
     .select('id')
     .single();
-  if (error) throw error;
+  if (error) {
+    // Handle concurrent creation race safely
+    if (error.code === '23505') {
+      const { data: retry } = await client
+        .from('conversations')
+        .select('id')
+        .eq('listing_id', listing.id)
+        .eq('buyer_id', buyerId)
+        .maybeSingle();
+      if (retry?.id) return retry.id as string;
+    }
+    throw error;
+  }
 
   const convId = created.id as string;
   const { error: msgError } = await client.from('messages').insert({
     conversation_id: convId,
     sender_id: buyerId,
-    body: initialMessage,
+    body: initialMessage.trim(),
   });
-  if (msgError) throw msgError;
+  if (msgError) {
+    throw msgError;
+  }
   return convId;
 }
 
@@ -689,14 +968,29 @@ export async function sendMessageInSupabase(
   isSenderBuyer: boolean
 ): Promise<void> {
   const client = requireClient();
+  const cleanText = text.trim();
+  if (!cleanText) return;
+
+  // Prefer atomic RPC (inserts message + updates unread flags together)
+  const rpcRes = await client.rpc('send_message_and_notify', {
+    p_conversation_id: conversationId,
+    p_body: cleanText,
+  });
+
+  if (!rpcRes.error) return;
+  if (!isMissingRpcError(rpcRes.error)) {
+    throw rpcRes.error;
+  }
+
+  // Fallback with explicit error check on conversation update
   const { error } = await client.from('messages').insert({
     conversation_id: conversationId,
     sender_id: senderId,
-    body: text.trim(),
+    body: cleanText,
   });
   if (error) throw error;
 
-  await client
+  const { error: convError } = await client
     .from('conversations')
     .update({
       unread_by_seller: isSenderBuyer,
@@ -704,6 +998,7 @@ export async function sendMessageInSupabase(
       updated_at: new Date().toISOString(),
     })
     .eq('id', conversationId);
+  if (convError) throw convError;
 }
 
 export async function markConversationRead(
@@ -711,24 +1006,43 @@ export async function markConversationRead(
   isBuyer: boolean
 ): Promise<void> {
   const client = requireClient();
-  await client
+  const rpcRes = await client.rpc('mark_conversation_read', {
+    p_conversation_id: conversationId,
+  });
+  if (!rpcRes.error) return;
+  if (!isMissingRpcError(rpcRes.error)) {
+    console.warn('Dagaba: mark_conversation_read:', rpcRes.error.message);
+    return;
+  }
+
+  const { error } = await client
     .from('conversations')
     .update(isBuyer ? { unread_by_buyer: false } : { unread_by_seller: false })
     .eq('id', conversationId);
+  if (error) {
+    console.warn('Dagaba: impossible de marquer la conversation comme lue:', error.message);
+  }
 }
 
 export function subscribeToMessages(onInsert: () => void): () => void {
   if (!supabase) return () => {};
+  let timer: number | undefined;
+  const debounced = () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => onInsert(), 250);
+  };
+
   const channel = supabase
     .channel('dagaba-messages-live')
     .on(
       'postgres_changes',
       { event: 'INSERT', schema: 'public', table: 'messages' },
-      () => onInsert()
+      debounced
     )
     .subscribe();
 
   return () => {
+    window.clearTimeout(timer);
     void supabase?.removeChannel(channel);
   };
 }
@@ -748,7 +1062,12 @@ export async function submitReportInSupabase(
     reason,
     details,
   });
-  if (error) throw error;
+  if (error) {
+    if (error.code === '23505') {
+      throw new Error('Vous avez déjà signalé cette annonce. La modération va l’examiner.');
+    }
+    throw error;
+  }
 }
 
 export async function fetchReports(): Promise<ListingReport[]> {

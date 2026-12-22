@@ -1,44 +1,50 @@
-# Sauvegarde, vérification et retour arrière — Étape 1 (Sécurité Dagaba)
+# Guide simple — Sauvegarde, vérification, migration et retour arrière (Dagaba)
 
-Aucune donnée utilisateur n’est supprimée ou modifiée par cette étape.
+Projet Supabase : **`https://cvoyuwifabqwvnsjhxvh.supabase.co`**
 
-## 1. Sauvegarde avant migration (obligatoire)
+Aucune donnée réelle, aucun compte, aucune annonce et aucune conversation ne sont supprimés par ces scripts. Le trigger **`trg_protect_conversation_identity`** déjà présent est **conservé sans doublon**.
 
-1. **Sauvegarde gérée Supabase** : ouvrez **Supabase Dashboard → Database → Backups** et vérifiez qu’un point de sauvegarde récent existe (ou créez-en un si votre offre le permet).
-2. **Sauvegarde locale recommandée (offre gratuite)** : exportez un dump schéma + données depuis votre ordinateur avec `pg_dump` (chaîne de connexion depuis **Database → Connection string**, jamais stockée dans le projet) :
+---
+
+## Étape 1 — Sauvegarder la base (avant toute modification)
+
+1. Ouvrez **Supabase Dashboard → Database → Backups**.
+2. Vérifiez qu’une sauvegarde récente existe.
+3. *(Recommandé sur offre gratuite)* Depuis votre ordinateur, faites une copie locale :
    ```bash
-   pg_dump "$SUPABASE_DB_URL" --no-owner --no-privileges -f dagaba_backup_avant_002.sql
+   pg_dump "VOTRE_CONNECTION_STRING_SUPABASE" --no-owner --no-privileges -f dagaba_backup_avant_002.sql
    ```
-   *(Gardez ce fichier hors de Git.)*
+   *(Gardez ce fichier sur votre ordinateur, ne l’envoyez jamais dans GitHub ni dans le chat.)*
 
-## 2. Vérifier l’état existant (lecture seule)
+## Étape 2 — Vérifier l’état actuel (lecture seule)
 
-Dans **Supabase Dashboard → SQL Editor → New query**, exécutez `supabase/migrations/000_check_existing_state.sql` et vérifiez :
-- Si `trg_protect_conversation_fields` ou `trg_protect_listing_fields` existent déjà (ils ne seront pas recréés en double).
-- Si la requête #7 détecte des signalements ouverts en doublon (aucune ligne ne sera supprimée : l’index unique sera simplement ignoré avec une `NOTICE`).
+1. Ouvrez **Supabase Dashboard → SQL Editor → New query**.
+2. Copiez-collez tout le contenu de `supabase/migrations/000_check_existing_state.sql`.
+3. Cliquez sur **Run**.
+4. Vérifiez dans les résultats :
+   - Les 6 tables (`profiles`, `listings`, `favorites`, `conversations`, `messages`, `reports`) ont bien `rls_enabled = true`.
+   - `trg_protect_conversation_identity` apparaît bien sur `conversations`.
+   - Notez s’il existe des doublons de signalements ouverts (requête #8).
 
-## 3. Appliquer la migration de sécurité
+## Étape 3 — Appliquer la migration 002 (après votre accord)
 
-1. Exécutez `supabase/migrations/002_dagaba_security_fixes.sql` dans le **SQL Editor**.
-2. Vérifiez que la transaction se termine par `Success. No rows returned` (et consultez l’onglet *Messages* pour les éventuelles `NOTICE`).
-3. Déployez la version mise à jour de l’application (qui lit les vendeurs publics depuis `public.public_seller_profiles`).
+1. Dans **SQL Editor → New query**, copiez-collez `supabase/migrations/002_dagaba_security_fixes.sql`.
+2. Cliquez sur **Run**.
+3. Lisez l’onglet **Messages** : vous devez voir `CONSERVÉ : trg_protect_conversation_identity existe déjà — aucun doublon créé.` (et éventuellement un avertissement si des signalements en doublon existaient — rien n’est supprimé).
+4. La dernière ligne (`notify pgrst, 'reload schema';`) force Supabase à reconnaître immédiatement `public.public_seller_profiles` et corrige définitivement l’erreur **`PGRST205`**.
 
-## 4. Tests rapides de sécurité après migration
+## Étape 4 — Tests de vérification rapides après migration
 
-- **Visiteur non connecté (`anon`)** :
-  - `listings` et `public_seller_profiles` s’affichent normalement.
-  - `select * from public.profiles;` ne renvoie aucune ligne d’autres utilisateurs (aucun numéro d’acheteur ni rôle `admin` exposé).
-- **Participant à une conversation** :
-  - Tenter `update conversations set seller_id = '...' where id = '...';` échoue avec *« Les identifiants et participants d’une conversation ne peuvent pas être modifiés »*.
-- **Vendeur** :
-  - Tenter `update listings set views = 9999 where id = '...';` échoue.
-  - Tenter de republier une annonce passée en `retire` par l’admin échoue.
-- **SQL Editor (admin projet)** :
-  - La requête manuelle de promotion du premier administrateur fonctionne désormais.
+- **Catalogue public** : ouvrez Dagaba sans être connecté → les annonces s’affichent sans erreur `PGRST205`, la catégorie **Autres animaux** est présente.
+- **Protection acheteurs** : dans SQL Editor en testant le rôle `anon`, `select * from public.profiles;` ne retourne aucune ligne d’acheteur.
+- **Conversation** : un acheteur envoie un message sur une annonce active → le vendeur reçoit le message, répond, et l’indicateur non lu s’affiche et disparaît à l’ouverture.
+- **Annonce vendue** : impossible de créer une nouvelle conversation ni de cliquer sur Appeler/WhatsApp/Message sur une annonce `vendu`.
 
-## 5. Procédure de retour arrière (Rollback)
+## Étape 5 — Retour arrière sécurisé (si nécessaire)
 
-Si un problème apparaît après l’exécution de `002_dagaba_security_fixes.sql` :
-1. Exécutez `supabase/migrations/002_dagaba_security_fixes_rollback.sql` dans le **SQL Editor**.
-2. Aucune donnée (`profiles`, `listings`, `favorites`, `conversations`, `messages`, `reports`, Storage) n’est supprimée.
-3. Redéployez l’ancienne version frontend si nécessaire.
+Si un problème survient, exécutez `supabase/migrations/002_dagaba_security_fixes_rollback.sql` dans **SQL Editor**.
+Ce script :
+- ne supprime **aucune** donnée utilisateur ;
+- ne supprime **pas** `trg_protect_conversation_identity` ;
+- ne rend **pas** les numéros des acheteurs publics ;
+- conserve la catégorie `autre` si au moins une annonce l’utilise déjà.

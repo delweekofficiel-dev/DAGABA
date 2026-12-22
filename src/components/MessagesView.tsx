@@ -10,7 +10,7 @@ interface MessagesViewProps {
   conversations: Conversation[];
   activeConversationId: string | null;
   onSelectConversation: (id: string | null) => void;
-  onSendMessage: (conversationId: string, text: string) => void;
+  onSendMessage: (conversationId: string, text: string) => Promise<boolean>;
   onOpenListing: (listingId: string) => void;
 }
 
@@ -25,6 +25,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 }) => {
   const t = TRANSLATIONS[lang];
   const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
   const userConversations = conversations
@@ -38,11 +40,26 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [active?.messages.length]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!active || !draft.trim()) return;
-    onSendMessage(active.id, draft.trim());
-    setDraft('');
+    if (!active || !draft.trim() || sending) return;
+    const text = draft.trim();
+    setSending(true);
+    setSendError(null);
+    try {
+      const ok = await onSendMessage(active.id, text);
+      if (ok) {
+        setDraft('');
+      } else {
+        setSendError(
+          lang === 'bm'
+            ? 'Bataki ma se ka ci. A lajɛ kokura.'
+            : 'Échec de l’envoi du message. Vérifiez votre connexion et réessayez.'
+        );
+      }
+    } finally {
+      setSending(false);
+    }
   };
 
   return (
@@ -63,8 +80,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             }`}
           >
             {userConversations.map((conv) => {
-              const otherName =
-                conv.buyerId === currentUser.id ? conv.sellerName : conv.buyerName;
+              const isBuyer = conv.buyerId === currentUser.id;
+              const otherName = isBuyer ? conv.sellerName : conv.buyerName;
+              const isUnread = isBuyer ? Boolean(conv.unreadByBuyer) : Boolean(conv.unreadBySeller);
               const lastMsg = conv.messages[conv.messages.length - 1];
               const isSelected = active?.id === conv.id;
               return (
@@ -73,12 +91,28 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                   type="button"
                   onClick={() => onSelectConversation(conv.id)}
                   className={`w-full p-4 text-left transition cursor-pointer ${
-                    isSelected ? 'bg-[#E7F3EC]' : 'hover:bg-[#F6F8F5]'
+                    isSelected
+                      ? 'bg-[#E7F3EC]'
+                      : isUnread
+                      ? 'bg-[#F3FAF6] hover:bg-[#E7F3EC]/70'
+                      : 'hover:bg-[#F6F8F5]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-sm text-[#14221A] truncate">
-                      {otherName}
+                    <span className="flex items-center gap-2 min-w-0">
+                      {isUnread && (
+                        <span
+                          className="w-2.5 h-2.5 rounded-full bg-[#146C43] shrink-0"
+                          aria-label="Message non lu"
+                        />
+                      )}
+                      <span
+                        className={`text-sm text-[#14221A] truncate ${
+                          isUnread ? 'font-bold' : 'font-semibold'
+                        }`}
+                      >
+                        {otherName}
+                      </span>
                     </span>
                     <span className="text-xs text-[#4A5D52] shrink-0">
                       {formatRelativeDate(conv.updatedAt, lang)}
@@ -88,7 +122,11 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     {conv.listingTitle}
                   </div>
                   {lastMsg && (
-                    <div className="text-xs text-[#4A5D52] mt-1 truncate">
+                    <div
+                      className={`text-xs mt-1 truncate ${
+                        isUnread ? 'font-semibold text-[#14221A]' : 'text-[#4A5D52]'
+                      }`}
+                    >
                       {lastMsg.text}
                     </div>
                   )}
@@ -153,7 +191,12 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                               isMine ? 'text-white/75' : 'text-[#4A5D52]'
                             }`}
                           >
-                            {formatRelativeDate(msg.createdAt, lang)}
+                            {new Date(msg.createdAt).toLocaleString('fr-FR', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
                           </div>
                         </div>
                       </div>
@@ -162,8 +205,14 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                   <div ref={endRef} />
                 </div>
 
+                {sendError && (
+                  <div className="px-4 py-2 bg-[#FEF2F2] border-t border-[#FECACA] text-xs font-medium text-[#991B1B]">
+                    {sendError}
+                  </div>
+                )}
+
                 <form
-                  onSubmit={handleSubmit}
+                  onSubmit={(e) => void handleSubmit(e)}
                   className="p-3 bg-white border-t border-[#DDE4DD] flex items-center gap-2"
                 >
                   <input
@@ -171,14 +220,16 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
                     placeholder={t.writeMessagePlaceholder}
+                    maxLength={2000}
                     className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#F6F8F5] border border-[#DDE4DD] text-sm text-[#14221A] focus:outline-none focus:ring-2 focus:ring-[#146C43]"
                   />
                   <button
                     type="submit"
-                    className="min-h-[46px] px-5 rounded-xl bg-[#146C43] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#0F5333] cursor-pointer shrink-0"
+                    disabled={sending || !draft.trim()}
+                    className="min-h-[46px] px-5 rounded-xl bg-[#146C43] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#0F5333] disabled:opacity-50 cursor-pointer shrink-0"
                   >
                     <Send className="w-4 h-4" />
-                    <span className="hidden sm:inline">{t.send}</span>
+                    <span className="hidden sm:inline">{sending ? '…' : t.send}</span>
                   </button>
                 </form>
               </>

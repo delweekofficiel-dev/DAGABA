@@ -1,89 +1,58 @@
 -- ============================================================================
--- DAGABA — RETOUR ARRIÈRE (ROLLBACK) DE 002_dagaba_security_fixes.sql
+-- DAGABA — RETOUR ARRIÈRE SÉCURISÉ (ROLLBACK) DE 002_dagaba_security_fixes.sql
 --
--- Utilisez ce script UNIQUEMENT si vous devez revenir à l'état exact de
--- 001_dagaba_schema.sql. Ne supprime aucune donnée utilisateur.
+-- PRINCIPES DE SÉCURITÉ STRICTEMENT RESPECTÉS :
+-- - NE SUPPRIME JAMAIS aucune donnée (aucun DELETE, TRUNCATE, DROP TABLE).
+-- - NE SUPPRIME JAMAIS trg_protect_conversation_identity.
+-- - NE RESTAURE JAMAIS profiles_select_public (using true) — les téléphones
+--   et données privées des acheteurs restent protégés.
+-- - NE RESTAURE JAMAIS les anciennes politiques RLS permissives.
+-- - Retire uniquement les nouveaux objets applicatifs optionnels ajoutés par 002.
 -- ============================================================================
 
 begin;
 
--- 1. Retirer l'index anti-doublon des signalements ouverts
+-- 1. Retirer uniquement les fonctions RPC ajoutées par 002 (le frontend a un fallback)
+drop function if exists public.mark_conversation_read(uuid);
+drop function if exists public.send_message_and_notify(uuid, text);
+drop function if exists public.create_conversation_with_message(uuid, text);
+
+-- 2. Retirer les nouveaux index de performance / anti-doublon si besoin
 drop index if exists public.idx_reports_unique_open_per_user;
+drop index if exists public.idx_reports_reporter;
+drop index if exists public.idx_reports_listing;
+drop index if exists public.idx_conversations_listing;
+drop index if exists public.idx_favorites_listing;
+drop index if exists public.idx_listings_region;
 
--- 2. Restaurer la politique Storage d'insertion précédente
-drop policy if exists "listing_photos_owner_insert" on storage.objects;
-create policy "listing_photos_owner_insert" on storage.objects
-  for insert to authenticated
-  with check (
-    bucket_id = 'listing-photos'
-    and (storage.foldername(name))[1] = auth.uid()::text
-  );
-
--- 3. Retirer le trigger de verrouillage sur listings et restaurer increment_listing_views
-drop trigger if exists trg_protect_listing_fields on public.listings;
-drop function if exists public.protect_listing_privileged_fields();
-
-create or replace function public.increment_listing_views(p_listing_id uuid)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
+-- 3. Catégorie 'autre' : ne revenir à l'ancienne contrainte QUE si aucune annonce ne l'utilise
+do $$
+declare
+  autre_count integer;
 begin
-  update public.listings
-  set views = views + 1
-  where id = p_listing_id and status in ('active', 'vendu');
-end;
-$$;
-
-revoke all on function public.increment_listing_views(uuid) from public;
-grant execute on function public.increment_listing_views(uuid) to anon, authenticated;
-
--- 4. Retirer le trigger de verrouillage sur conversations et restaurer la policy insert
-drop trigger if exists trg_protect_conversation_fields on public.conversations;
-drop function if exists public.protect_conversation_immutable_fields();
-
-drop policy if exists "conversations_insert_buyer" on public.conversations;
-create policy "conversations_insert_buyer" on public.conversations
-  for insert with check (
-    auth.uid() = buyer_id
-    and buyer_id <> seller_id
-    and exists (
-      select 1 from public.listings l
-      where l.id = listing_id
-        and l.seller_id = seller_id
-        and l.status in ('active', 'vendu')
-    )
-  );
-
--- 5. Restaurer la lecture publique précédente sur profiles et supprimer la vue
-drop policy if exists "profiles_select_authorized" on public.profiles;
-create policy "profiles_select_public" on public.profiles
-  for select using (true);
-
-drop view if exists public.public_seller_profiles;
-
--- 6. Restaurer protect_profile_privileged_fields() d'origine
-create or replace function public.protect_profile_privileged_fields()
-returns trigger
-language plpgsql
-security definer
-set search_path = public
-as $$
-begin
-  if auth.role() = 'service_role' or public.is_admin() then
-    return new;
+  select count(*) into autre_count from public.listings where category = 'autre';
+  if autre_count > 0 then
+    raise notice 'CONSERVÉ : % annonce(s) utilisent la catégorie "autre". Contrainte non modifiée pour préserver vos données.', autre_count;
+  else
+    alter table public.listings drop constraint if exists listings_category_check;
+    alter table public.listings
+      add constraint listings_category_check
+      check (category in ('chevre', 'mouton', 'boeuf', 'poulet', 'lapin'));
   end if;
-  if new.role is distinct from old.role then
-    raise exception 'Seul un administrateur peut modifier le rôle d’un compte.';
-  end if;
-  if new.verified is distinct from old.verified then
-    raise exception 'Seul un administrateur peut valider le badge vendeur vérifié.';
-  end if;
-  return new;
-end;
-$$;
+end $$;
 
-drop function if exists public.is_privileged_db_context();
+-- ----------------------------------------------------------------------------
+-- ÉLÉMENTS VOLONTAIREMENT CONSERVÉS POUR VOTRE SÉCURITÉ :
+-- - public.trg_protect_conversation_identity (intact)
+-- - public.trg_protect_profile_fields (intact)
+-- - public.trg_protect_listing_fields (intact)
+-- - public.profiles RLS "profiles_select_authorized" (acheteurs protégés)
+-- - public.public_seller_profiles (vue publique sécurisée vendeurs)
+-- - public.conversations RLS "conversations_insert_buyer" (status = 'active')
+-- - storage.objects RLS "listing_photos_owner_insert" (seller/admin ou avatar perso)
+-- - colonnes avatar_url, suspended, region (conservées pour ne perdre aucune donnée)
+-- ----------------------------------------------------------------------------
 
 commit;
+
+notify pgrst, 'reload schema';
